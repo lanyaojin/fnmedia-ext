@@ -30,6 +30,8 @@ CLASS_REFRESH = 6 * 3600
 PAGE_TTL = 10 * 60
 # 空页（多为慢源抖动超时）只短缓存，避免该页被长时间冻结
 EMPTY_TTL = 15
+# standalone 独立库窗口结果的短缓存：挡住客户端重复打开媒体库的重复深翻
+STANDALONE_WINDOW_TTL = 60
 HTTP_TIMEOUT = 12.0
 
 # 大类 -> 展示名 / MediaDB category
@@ -85,32 +87,6 @@ def _custom_match(brief: dict, keywords: list[str]) -> bool:
     hay = (brief or {}).get("type_name") or ""
     return bool(hay) and any(k and k in hay for k in keywords)
 
-
-def _allowed_key(allowed) -> tuple | None:
-    """源筛选的缓存键：None = 不限制；否则排序后的去重元组。"""
-    if not allowed:
-        return None
-    try:
-        return tuple(sorted({str(s) for s in allowed if s}))
-    except Exception:
-        return None
-
-
-def match_keywords(hay: str, include, exclude) -> bool:
-    """单库关键词过滤（纯函数，供 catalog 与 app 层复用）：
-    看给定文本子串；exclude 任一命中即排除，优先于 include；
-    include 为空 = 不要求命中。"""
-    hay = hay or ""
-    if any(k and k in hay for k in (exclude or [])):
-        return False
-    if include:
-        return any(k and k in hay for k in include)
-    return True
-
-
-def _brief_keywords_hay(brief: dict) -> str:
-    return " ".join(str((brief or {}).get(k) or "")
-                    for k in ("title", "remarks", "type_name"))
 
 # 名称关键字（匹配 type_name 子串）。顺序：动漫/综艺优先于“电影/剧”判定。
 _ANIME_KW = ("动漫", "动画", "番剧", "卡通")
@@ -268,6 +244,12 @@ class Catalog:
         # 注意：_dense/_seen_guids/_scanned_page 的键是 (scope_key, allowed_key)，
         # 不同源筛选组合各用独立密集缓冲，互不串源；allowed_key=None = 不限制。
 
+        # standalone 独立库窗口的短时结果缓存：key=(scope, offset, limit)，
+        # 避免客户端重复打开同一媒体库时每次都跨四类重新深翻（实测 1~5s），
+        # 同时与 folder 冷片搜索争抢事件循环/连接池。短 TTL 兼顾“最近更新”新鲜度。
+        self._standalone_cache: dict[tuple, tuple[float, list, int]] = {}
+
+
     def reset(self) -> None:
         """清空海量库分类路由/分页/聚合缓冲（管理页一键清缓存）。
         下次浏览海量库时重新探测分类并深翻。"""
@@ -282,6 +264,7 @@ class Catalog:
             self._scanned_page.clear()
             self._dense_count.clear()
             self._fallbacks.clear()
+            self._standalone_cache.clear()
 
     @staticmethod
     def _scope_key(scope: str, cat: str) -> str:
@@ -490,6 +473,24 @@ class Catalog:
         with self._lock:
             return bool(self._routes.get(self._scope_key(scope, cat)))
 
+    def find_brief_by_guid(self, guid: str) -> dict | None:
+        """纯本地、零网络：在已缓存的密集列表/分页里按 guid 反查目录片 brief。
+
+        供二级线路墙对“海量库冷片”（非 chart、尚未 remember 进 store）按需
+        落库使用；找不到返回 None（调用方再走搜索绑定或返回空）。"""
+        if not guid:
+            return None
+        with self._lock:
+            for briefs in list(self._dense.values()):
+                for b in briefs:
+                    if b.get("guid") == guid:
+                        return b
+            for _ts, briefs, _ttl in list(self._page_cache.values()):
+                for b in briefs:
+                    if b.get("guid") == guid:
+                        return b
+        return None
+
     def pagecount(self, cat: str, scope: str = AGG_SCOPE) -> int:
         with self._lock:
             routes = self._routes.get(self._scope_key(scope, cat)) or []
@@ -526,24 +527,18 @@ class Catalog:
         return out
 
     async def custom_window(self, lib: dict, offset: int,
-                            limit: int, allowed_sources=None,
-                            include=None, exclude=None) -> list[dict]:
+                            limit: int) -> list[dict]:
         """子库窗口：按父库偏移顺序扫描、过滤，直到攒够 offset+limit 或父库翻完。
 
         父库窗口本身已去重，过滤后仍去重；扫描步长 100，父库 total 为上界，
         不会无限翻页。结果按父库顺序返回（与父库浏览顺序一致）。
-        过滤分两层：先 type_name 关键字（子库定义），再单库关键词
-        （include/exclude，看标题/备注/子分类名）；源筛选经父库窗口的
-        allowed_sources 落到深翻源选择。任一过滤条件变化则缓存 key 变化。
+        过滤只看 type_name 关键字（子库定义）。
         """
         parent = lib["parent"]
         keywords = list(lib["keywords"])
-        inc = list(include or [])
-        exc = list(exclude or [])
-        akey = _allowed_key(allowed_sources)
         offset = max(0, int(offset))
         limit = max(1, min(int(limit), 100))
-        key = (lib["id"], tuple(keywords), parent, akey, tuple(inc), tuple(exc))
+        key = (lib["id"], tuple(keywords), parent)
         with self._lock:
             dense, scanned = self._custom_cache.get(key, ([], 0))
             dense = list(dense)
@@ -554,14 +549,12 @@ class Catalog:
         chunk = 100
         while len(dense) < need and scanned < parent_total:
             rows = await self.get_window(parent, scanned,
-                                         min(chunk, parent_total - scanned),
-                                         allowed_sources=allowed_sources)
+                                         min(chunk, parent_total - scanned))
             if not rows:
                 break
             scanned += len(rows)
             for b in rows:
-                if _custom_match(b, keywords) and match_keywords(
-                        _brief_keywords_hay(b), inc, exc):
+                if _custom_match(b, keywords):
                     dense.append(b)
             if len(rows) < chunk:
                 break
@@ -572,61 +565,20 @@ class Catalog:
                 self._custom_cache.pop(oldest, None)
         return dense[offset:offset + limit]
 
-    async def filtered_window(self, cat: str, offset: int, limit: int,
-                            allowed_sources=None,
-                            include=None, exclude=None) -> list[dict]:
-        """海量库过滤窗口：与 custom_window 同款扫描模式，供带源筛选或关键词
-        过滤的海量库使用。无任何过滤时调用方应直接走 get_window，避免为每个
-        无过滤请求建过滤缓存。total 仍用父库 total 作上界估计，前端以空窗
-        自然停止（与 custom_total 口径一致）。"""
-        offset = max(0, int(offset))
-        limit = max(1, min(int(limit), 100))
-        inc = list(include or [])
-        exc = list(exclude or [])
-        key = (cat, _allowed_key(allowed_sources), tuple(inc), tuple(exc))
-        with self._lock:
-            dense, scanned = self._filtered_cache.get(key, ([], 0))
-            dense = list(dense)
-        parent_total = self.total(cat)
-        if parent_total <= 0:
-            return []
-        need = offset + limit
-        chunk = 100
-        while len(dense) < need and scanned < parent_total:
-            rows = await self.get_window(cat, scanned,
-                                         min(chunk, parent_total - scanned),
-                                         allowed_sources=allowed_sources)
-            if not rows:
-                break
-            scanned += len(rows)
-            for b in rows:
-                if match_keywords(_brief_keywords_hay(b), inc, exc):
-                    dense.append(b)
-            if len(rows) < chunk:
-                break
-        with self._lock:
-            self._filtered_cache[key] = (dense, scanned)
-            if len(self._filtered_cache) > 64:
-                oldest = next(iter(self._filtered_cache))
-                self._filtered_cache.pop(oldest, None)
-        return dense[offset:offset + limit]
-
     def routes_stale(self) -> bool:
         return (not self._updated) or (time.time() - self._updated) >= CLASS_REFRESH
 
     # -------------------------------------------------- 页级抓取
-    async def _extend_dense(self, scope: str, cat: str, need_count: int,
-                            allowed_sources=None) -> int:
+    async def _extend_dense(self, scope: str, cat: str, need_count: int) -> int:
         """顺序翻页直到去重后的累计条目数达到 need_count（或翻到该源末页）。"""
         sk = self._scope_key(scope, cat)
-        dkey = (sk, _allowed_key(allowed_sources))
         pc = self.pagecount(cat, scope)
-        seen = self._seen_guids.setdefault(dkey, set())
-        dense = self._dense.setdefault(dkey, [])
-        pg = self._scanned_page.get(dkey, 0) + 1
+        seen = self._seen_guids.setdefault(sk, set())
+        dense = self._dense.setdefault(sk, [])
+        pg = self._scanned_page.get(sk, 0) + 1
         empty_streak = 0
         while len(dense) < need_count and pg <= pc:
-            rows = await self.get_page(cat, pg, scope, allowed_sources)
+            rows = await self.get_page(cat, pg, scope)
             added = 0
             for b in rows:
                 gid = b.get("guid")
@@ -635,43 +587,36 @@ class Catalog:
                 seen.add(gid); dense.append(b); added += 1
             if added:
                 # 只有真正取到新增才把游标前移，慢源抖动的空页下次可重试
-                self._scanned_page[dkey] = pg
+                self._scanned_page[sk] = pg
                 pg += 1
                 empty_streak = 0
             else:
                 # 连续多页空（超时/末页）才停止，容忍慢源的偶发抖动
                 empty_streak += 1
                 if empty_streak >= 3:
-                    self._scanned_page[dkey] = pg
+                    self._scanned_page[sk] = pg
                     break
                 pg += 1
         self._dense_count[dkey] = len(dense)
         return len(dense)
 
     async def get_window(self, cat: str, offset: int, limit: int,
-                         scope: str = AGG_SCOPE, allowed_sources=None) -> list[dict]:
-        """按“去重后的全局偏移”取一窗 brief，自动顺序跨 CMS 页，密集无重复。
-
-        allowed_sources 不为空时只用这些源的路由深翻，且密集缓冲按源筛选
-        组合隔离（不同筛选组合互不串源）；None = 不限制，走原有单缓冲。"""
+                         scope: str = AGG_SCOPE) -> list[dict]:
+        """按“去重后的全局偏移”取一窗 brief，自动顺序跨 CMS 页，密集无重复。"""
         offset = max(0, int(offset))
         limit = max(1, min(int(limit), 100))
         sk = self._scope_key(scope, cat)
-        dkey = (sk, _allowed_key(allowed_sources))
-        dense = self._dense.setdefault(dkey, [])
+        dense = self._dense.setdefault(sk, [])
         if len(dense) < offset + limit:
-            await self._extend_dense(scope, cat, offset + limit, allowed_sources)
+            await self._extend_dense(scope, cat, offset + limit)
         return dense[offset:offset + limit]
 
-    async def get_page(self, cat: str, page: int, scope: str = AGG_SCOPE,
-                         allowed_sources=None) -> list[dict]:
-        """取某作用域某大类第 page 页（1 起）的可播放 brief 列表（已入库）。
-
-        页缓存键含源筛选组合，筛选变化后旧缓存不会串源。"""
+    async def get_page(self, cat: str, page: int, scope: str = AGG_SCOPE) -> list[dict]:
+        """取某作用域某大类第 page 页（1 起）的可播放 brief 列表（已入库）。"""
         page = max(1, int(page))
         if page > MAX_PAGES:
             return []
-        key = (scope, cat, page, _allowed_key(allowed_sources))
+        key = (scope, cat, page)
         with self._lock:
             hit = self._page_cache.get(key)
             if hit:
@@ -687,7 +632,7 @@ class Catalog:
 
             async def work():
                 try:
-                    briefs = await self._load_page(scope, cat, page, allowed_sources)
+                    briefs = await self._load_page(scope, cat, page)
                     with self._lock:
                         # 空结果只短缓存，避免慢源一次抖动把该页冻结 10 分钟
                         ttl = EMPTY_TTL if not briefs else PAGE_TTL
@@ -766,18 +711,11 @@ class Catalog:
             })
         return briefs
 
-    async def _load_page(self, scope: str, cat: str, page: int,
-                         allowed_sources=None) -> list[dict]:
+    async def _load_page(self, scope: str, cat: str, page: int) -> list[dict]:
         from store import store
         with self._lock:
             routes = list(self._routes.get(self._scope_key(scope, cat)) or [])
         if scope == AGG_SCOPE:
-            # 源筛选：先按允许源过滤路由、再取前 4 条做回退链；单源作用域
-            # 本来就只有一个源，忽略该参数。
-            allowed = _allowed_key(allowed_sources)
-            if allowed is not None:
-                aset = set(allowed)
-                routes = [r for r in routes if r.get("source_id") in aset]
             routes = routes[:4]
         if not routes:
             return []
@@ -806,6 +744,9 @@ class Catalog:
                     async def bound(r):
                         async with sem:
                             return await fetch_one(client, r, timeout)
+                    # 预初始化：任务被取消（CancelledError）时 results 也已定义，
+                    # 避免 UnboundLocalError 导致后台预热 Future 异常未回收。
+                    results: list = []
                     results = await asyncio.gather(
                         *[bound(r) for r in routes],
                         return_exceptions=True)
@@ -828,16 +769,31 @@ class Catalog:
                     return store.remember_merged(briefs)
             return []
 
-        # 跨源聚合：串行回退（不同源结果应一致，并发会无谓翻倍请求）
-        async with netutil.async_client(verify=False, timeout=HTTP_TIMEOUT) as client:
-            for route in routes:
-                got = await fetch_one(client, route, HTTP_TIMEOUT)
-                if not got:
-                    continue
-                source, _route, vods = got
-                briefs = self._briefs_from_vods(vods, source, route, scope, cat)
-                if briefs:
-                    return store.remember_merged(briefs)
+        # 跨源聚合：并发竞速（旧实现串行回退，首个源超时 12s 才换源，导致 TV 端
+        # 首屏 item/list 卡 4~6s 触发“加载失败”）。所有源同时发，最快返回有效
+        # 列表者胜出并取消其余；单飞去重由上层 _inflight/_page_cache 保证。
+        async with netutil.async_client(verify=False,
+                                        timeout=HTTP_TIMEOUT) as client:
+            tasks = [asyncio.ensure_future(fetch_one(client, r, HTTP_TIMEOUT))
+                     for r in routes]
+            try:
+                for fut in asyncio.as_completed(tasks):
+                    try:
+                        got = await fut
+                    except Exception:
+                        got = None
+                    if not got:
+                        continue
+                    source, route, vods = got
+                    briefs = self._briefs_from_vods(
+                        vods, source, route, scope, cat)
+                    if briefs:
+                        return store.remember_merged(briefs)
+            finally:
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
         return []
 
     async def warm_standalone(self, scope: str):
@@ -884,13 +840,23 @@ class Catalog:
 
         返回 (brief 列表, 估算 total)。四类各取 offset..offset+limit 的窗，
         再按排名轮次合并去重，最后按全局 offset 切片。
+        结果按 (scope, offset, limit) 短时缓存，避免客户端重复打开媒体库时
+        每次都跨四类重新深翻（实测 1~5s）并与二级目录搜索争抢连接池。
         """
+        key = (scope, int(offset), int(limit))
+        now = time.time()
+        with self._lock:
+            hit = self._standalone_cache.get(key)
+            if hit and now - hit[0] < STANDALONE_WINDOW_TTL:
+                return list(hit[1]), hit[2]
         src = self._source_by_id(scope)
         pool = CATS + [ADULT_CAT] if (_adult_on() and src and src.get("adult")) else CATS
         cats = [c for c in pool if self.available(c, scope)]
         if not cats:
             return [], 0
         end = offset + limit
+        # 预初始化：任务取消时 results 仍已定义，避免 UnboundLocalError
+        results: list = []
         results = await asyncio.gather(
             *[self._source_cat_window(scope, c, 0, end) for c in cats],
             return_exceptions=True)
@@ -912,7 +878,14 @@ class Catalog:
                     if g and g not in seen:
                         seen.add(g)
                         merged.append(b)
-        return merged[offset:offset + limit], total
+        window = merged[offset:offset + limit]
+        # 写短时缓存（限制条目数，避免长会话下无限增长）
+        with self._lock:
+            self._standalone_cache[key] = (time.time(), list(window), total)
+            if len(self._standalone_cache) > 256:
+                for _k in list(self._standalone_cache)[:128]:
+                    self._standalone_cache.pop(_k, None)
+        return window, total
 
     def standalone_available(self, scope: str) -> bool:
         src = self._source_by_id(scope)

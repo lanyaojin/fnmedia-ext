@@ -39,7 +39,8 @@ DEFAULTS = {
     "line_fastest": True,
     # 自动选最快线时最多参与竞速的候选线路数（控制起播开销）
     "line_fastest_max": 6,
-    # 竞速超时预算（秒）：超时未响应的线路本轮判慢，不阻塞起播
+    # 竞速超时预算（秒）：单条候选线探活上限。固化 0.2.42 最优基准=4.0s，
+    # gather 等全部候选、各自 4s 上限，轻量验活正常几百毫秒返回即胜出。
     "line_fastest_timeout": 4.0,
     # 默认线（高质量源）领先优势（秒）：它在该优势内返回就算赢，避免无谓抖动
     "line_fastest_prefer": 0.25,
@@ -47,6 +48,11 @@ DEFAULTS = {
     # 预测出本片最快线并记忆，点播放零竞速秒播；取代旧的全局源测速 speedbench ——
     # 是否在海报/搜索列表阶段对可见影片做轻量预热
     "linepredict_enabled": True,
+    # 浏览海量/独立库首屏时是否后台按片名全网补线。默认关闭：首屏一次对多达 18 部片
+    # 排队跨源搜索（信号量仅 2、单任务最长 12s），会持续抢占事件循环与连接池，把同时
+    # 进入的二级线路墙 item/list 拖到数秒。关闭后只在用户真正起播时补当前这一部，
+    # 线路菜单完整性不变（起播路径仍会触发 start_fill_lines），浏览/二级菜单更快。
+    "browse_fill_lines_enabled": False,
     # 每张海报最多探测的候选线数（只探最可能起播的前几条，避免压源站）
     "linepredict_max_lines": 3,
     # 预热结果记忆时长（分钟）
@@ -85,35 +91,12 @@ DEFAULTS = {
     "custom_catalog_libraries": [],
     # T4 远程订阅源的「T4 选片」聚合库（云端插件按需浏览/播放，非 CMS 深翻）
     "t4_library_enabled": True,
-    # 是否把每个启用的 TVBox 加固源（csp_*Guard，如比特/糯米/花花）生成为一张
-    # 独立“专区媒体库”卡片。默认关闭：加固源只作为播放时可切换的线路/搜索源，
-    # 不在媒体库列表里产生空库。需要专区墙时可在管理页打开。
+    # 历史 Guard 配置仅保留用于旧配置迁移；主线无安卓，三类入口一律停用。
     "guard_zone_enabled": False,
-    # 是否在飞牛原生媒体库注入单张「🛡加固影视」聚合库（源→分类片单，后台预取
-    # 缓存、请求即时返回）。与 guard_zone_enabled（每源一张专区墙）相互独立。
-    "guard_native_enabled": True,
-    # 加固源并入整个在线播放体系：任意在线影片的普通(CMS)线路全部不可播时，
-    # 用影片片名在可搜索加固源里元搜索聚合（复用 msearch 扇出竞速），把加固源
-    # 作为“兜底播放线路”救活。仅在普通线路全失败时才打 redroid，不拖慢正常播放。
-    # 仅完整版 GUARD 特性、且加固运行时就绪时生效。
-    "guard_playback_fallback": True,
+    "guard_native_enabled": False,
+    "guard_playback_fallback": False,
     # 置顶的虚拟媒体库 guid 集合（打开=在飞牛影视媒体库列表置顶，关闭=普通顺序）。
     "pinned_libs": [],
-    # 复刻新增：单库控制（启用 / 排序 / 源筛选 / 关键词过滤），默认全部等于现状，
-    # 部署后不改变任何可见行为，只有用户在管理页点了开关才生效。
-    # disabled_lib_guids：被用户停用的虚拟库 guid 列表（空 = 全部启用）。
-    #   停用同时影响媒体库列表与直接打开（与整组开关关闭行为一致），
-    #   与按分类隐藏不同：隐藏只影响列表展示。
-    # library_order：虚拟库 guid 全局顺序；展示时置顶组在前、组内按此顺序，
-    #   未列出的新库按原有顺序追加在组末（永不消失）。
-    # lib_sources：{guid: [source_id, ...]}，该库允许的源；缺失或空 = 全部启用源。
-    #   未知/已删源 id 读时丢弃，绝不崩溃。
-    # lib_keywords：{guid: {include: [...], exclude: [...]}}，条目级关键词过滤；
-    #   匹配看标题/备注/子分类名子串，exclude 优先于 include；空 = 不过滤。
-    "disabled_lib_guids": [],
-    "library_order": [],
-    "lib_sources": {},
-    "lib_keywords": {},
     # —— 虚拟媒体库显示开关 / 排序 / 子账号授权（稳定“库键”，见 vlibs.py）——
     # 管理员手动隐藏、不在飞牛影视显示的库键集合
     "lib_hidden": [],
@@ -136,6 +119,9 @@ DEFAULTS = {
     "hot_per_source": 120,    # 每个资源站最多抓取的可播条目
     "hot_pages_per_source": 6,  # 每个资源站翻“最近更新”的页数（每页约20条）
     "hot_refresh_interval": 6 * 3600,
+    # —— 海报预热（按需，不做全量后台预热）——
+    # 仅在用户实际浏览海报/搜索列表时由 schedule_prewarm_title 触发轻量探活，
+    # 不做无界后台拉取，避免抢占事件循环与连接池拖慢海报墙和媒体库。
     # —— 在线资源会话缓存 state/titles.json（issue #42：搜索越用越慢）——
     # 该文件每次合并搜索结果都会落盘；机械盘/ARM 盒子写几十 MB 要数秒，直接拖慢搜索。
     # 故同时给出「条数上限」和「字节上限」双重裁剪，并把落盘改为后台防抖异步写。
@@ -151,7 +137,7 @@ DEFAULTS = {
     # 慢的源排后），让能连通、延迟低的源默认排到更前。默认开启；关掉则只看质量权重。
     "auto_best_source": True,
     "admin_token": "",
-    # 仅用于「拉取订阅资源」的可选 HTTP(S) 代理（订阅配置 / spider jar / DRPY 脚本）。
+    # 仅用于「拉取订阅资源」的可选 HTTP(S) 代理（订阅配置与 DRPY JavaScript 规则）。
     # 播放、聚合搜索、CMS 探测等一律不走此代理（产品客户端保持 trust_env=False 直连）。
     # 形如 http://user:pass@host:port ；留空表示直连。
     "subscription_proxy": "",
@@ -174,18 +160,61 @@ DEFAULTS = {
     # 分片编码参数(SPS)指纹去广告：识别"重新编码拼接、无任何结构特征"的广告。
     # 只读分片头 4~32KB，按块时长加权投票 + 多重守卫，判定不确定时绝不删。
     "ad_filter_sps": True,
+    # —— 混合直连（播放端直连源站，视频分片不经过 NAS 中转）——
+    # 总开关，默认关闭：关闭时完全保持 v0.2.42 全量中转行为。开启后仅对【探测确认
+    # 可裸连】的普通 HLS 直放线，把 m3u8 内分片地址改写为源站绝对 URL 让播放器直连；
+    # AES 加密、去广告命中、解析(share)线、网盘/加固/T4 等特殊线一律自动回退中转。
+    "direct_play_enabled": False,
+    # 仅当线路首个分片在不带 Referer/UA 时仍返回 2xx/206 才允许直连（探测结果按源
+    # 域名+线路短期记忆，避免每次起播都探测）。
+    "direct_play_probe": True,
+    # 直连资格探测结果的内存记忆时长（秒）；失败域名在此时长内直接回退中转。
+    "direct_play_probe_ttl": 30 * 60,
 }
 
-# 已废弃、需从旧配置里清除的键
-_DEPRECATED = {"public_base", "strm_root"}
+# 已废弃、需从旧配置里清除的键（含曾引入后又移除的海报/冠军磁盘缓存）
+_DEPRECATED = {
+    "public_base", "strm_root",
+    # 磁盘缓存已按 v0.2.42 机制移除（海报纯透传+浏览器强缓存，播放清单仅内存）
+    "poster_disk_cache_enabled", "poster_cache_dir", "poster_disk_cache_max_mb",
+    "poster_mem_cache_max", "poster_cache_ttl",
+    "champion_cache_max_mb", "champion_cache_ttl",
+    # 用户已明确撤回的试验功能：按需/短窗竞速、可见海报测速绑定
+    "on_demand_race", "short_window_race", "poster_prewarm",
+}
 _BUILTIN_IDS = {s["id"] for s in DEFAULT_SOURCES}
 
 
+def _is_android_source(source: dict) -> bool:
+    """历史 Guard/普通 csp 源判定；DRPY、T4、CMS 与网盘模块不受影响。"""
+    sid = str(source.get("id") or "")
+    api = str(source.get("api") or "")
+    return bool(source.get("guard") or source.get("spider_src")
+                or sid.startswith(("guard-", "spider-"))
+                or api.startswith(("guard://", "csprun://")))
+
+
+def _normalize_no_android(cfg: dict) -> None:
+    """在读取与每次持久化时统一停用旧安卓入口，不删除历史源记录。"""
+    cfg["guard_native_enabled"] = False
+    cfg["guard_zone_enabled"] = False
+    cfg["guard_playback_fallback"] = False
+    for source in cfg.get("sources") or []:
+        if _is_android_source(source):
+            source["enabled"] = False
+            source["runtime_unavailable"] = True
+            source["runtime_reason"] = "主线已移除安卓运行时"
+
+
 class Config:
+    _is_android_source = staticmethod(_is_android_source)
+
     def __init__(self):
         self._cfg: dict = {}
+        self._drpy_live: dict = {}
         self._mtime = 0
         self.load()
+
 
 
     def load(self):
@@ -230,7 +259,10 @@ class Config:
                     if key in s:
                         m[key] = s[key]
                 merged.append(m)
+            # 历史 Guard/普通 csp 记录保留但不再进入可用源集合；加载时不主动
+            # 回写旧文件，后续正常保存配置会把统一的停用状态一并落盘。
             cfg["sources"] = merged
+            _normalize_no_android(cfg)
             cfg["removed_ids"] = sorted(removed)
             # 旧版本（单库/小数量）保存过的热门参数自动升级到深度爬取规模；
             # 仅在检测到旧小值时迁移一次，用户之后自定义的大值不会被覆盖。
@@ -242,6 +274,13 @@ class Config:
                     cfg["hot_per_source"] = DEFAULTS["hot_per_source"]; migrated = True
                 if not cfg.get("hot_pages_per_source"):
                     cfg["hot_pages_per_source"] = DEFAULTS["hot_pages_per_source"]; migrated = True
+                # 竞速单条超时：实验期曾改为 2.5s，现固化回 0.2.42 最优基准 4.0s。
+                # 仅把实验值 2.5 迁回，用户手动设过的其它值保留。
+                try:
+                    if abs(float(cfg.get("line_fastest_timeout", 0)) - 2.5) < 1e-9:
+                        cfg["line_fastest_timeout"] = DEFAULTS["line_fastest_timeout"]; migrated = True
+                except (TypeError, ValueError):
+                    pass
             except (TypeError, ValueError):
                 pass
             if migrated:
@@ -282,7 +321,10 @@ class Config:
     def enabled_sources(self):
         self.maybe_reload()
         with _LOCK:
-            return [dict(s) for s in self._cfg["sources"] if s.get("enabled")]
+            # 最后一道防线：即使调用方绕过 load/_persist 直接改内存，也绝不让
+            # 已移除的安卓源重新进入搜索、 catalog 路由或播放候选。
+            return [dict(s) for s in self._cfg["sources"]
+                    if s.get("enabled") and not _is_android_source(s)]
 
     def all_sources(self):
         self.maybe_reload()
@@ -298,6 +340,7 @@ class Config:
             self._persist(cfg)
 
     def _persist(self, cfg: dict):
+        _normalize_no_android(cfg)
         _STATE.parent.mkdir(parents=True, exist_ok=True)
         tmp = _STATE.with_suffix(".tmp")
         tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2))
@@ -372,7 +415,7 @@ class Config:
             return True, "ok"
 
     def set_subscription_proxy(self, proxy_url: str) -> tuple[bool, str]:
-        """保存「订阅资源抓取」专用代理（空串=直连）。仅用于订阅配置/jar/DRPY脚本，
+        """保存「订阅资源抓取」专用代理（空串=直连）。仅用于订阅配置与 DRPY 脚本，
         不影响播放与搜索。仅接受 http(s)/socks5 URL 形态。"""
         from urllib.parse import urlparse
         p = (proxy_url or "").strip()
@@ -496,129 +539,6 @@ class Config:
             cfg["pinned_libs"] = cur
             self._persist(cfg)
             return True, "ok"
-
-    # ---------------- 单库控制（复刻新增） ----------------
-    _LIB_KW_MAX = 20
-
-    def disabled_lib_guids(self) -> set:
-        with _LOCK:
-            try:
-                return {g for g in (self.get().get("disabled_lib_guids") or [])
-                        if isinstance(g, str) and g}
-            except TypeError:
-                return set()
-
-    def set_lib_disabled(self, guid: str, on: bool) -> tuple[bool, str]:
-        if not isinstance(guid, str) or not guid:
-            return False, "guid 非法"
-        with _LOCK:
-            cfg = self.get()
-            cur = [g for g in (cfg.get("disabled_lib_guids") or [])
-                   if isinstance(g, str) and g]
-            if on:
-                if guid not in cur:
-                    cur.append(guid)
-            else:
-                cur = [g for g in cur if g != guid]
-            cfg["disabled_lib_guids"] = cur
-            self._persist(cfg)
-        return True, "ok"
-
-    def library_order(self) -> list:
-        with _LOCK:
-            try:
-                return [g for g in (self.get().get("library_order") or [])
-                        if isinstance(g, str) and g]
-            except TypeError:
-                return []
-
-    @staticmethod
-    def _clean_guid_list(raw, cap: int = 500) -> list:
-        out, seen = [], set()
-        if isinstance(raw, list):
-            for g in raw:
-                if isinstance(g, str) and g and g not in seen:
-                    seen.add(g)
-                    out.append(g)
-                    if len(out) >= cap:
-                        break
-        return out
-
-    def set_library_order(self, order) -> tuple[bool, str]:
-        with _LOCK:
-            cfg = self.get()
-            cfg["library_order"] = self._clean_guid_list(order)
-            self._persist(cfg)
-        return True, "ok"
-
-    def known_source_ids(self) -> set:
-        with _LOCK:
-            return {s["id"] for s in self.get().get("sources", [])
-                    if isinstance(s, dict) and s.get("id")}
-
-    def lib_sources(self, guid: str) -> list | None:
-        """该库允许的源 id 列表；None = 不限制（全部启用源）。
-
-        保存过的未知/已删源 id 读时丢弃；丢弃后为空则视为不限制。"""
-        with _LOCK:
-            raw = (self.get().get("lib_sources") or {}).get(guid)
-            if not isinstance(raw, list) or not raw:
-                return None
-            known = self.known_source_ids()
-            out = [s for s in raw if isinstance(s, str) and s in known]
-            return out or None
-
-    def set_lib_sources(self, guid: str, ids) -> tuple[bool, str]:
-        if not isinstance(guid, str) or not guid:
-            return False, "guid 非法"
-        if ids is None or (isinstance(ids, list) and not ids):
-            # 空 = 清除限制，回到全部启用源
-            with _LOCK:
-                cfg = self.get()
-                mapping = dict(cfg.get("lib_sources") or {})
-                mapping.pop(guid, None)
-                cfg["lib_sources"] = mapping
-                self._persist(cfg)
-            return True, "ok"
-        if not isinstance(ids, list):
-            return False, "sources 须为列表"
-        with _LOCK:
-            cfg = self.get()
-            known = self.known_source_ids()
-            clean = [s for s in ids if isinstance(s, str) and s in known]
-            if not clean:
-                return False, "sources 里没有已知源（未知 id 已忽略）"
-            mapping = dict(cfg.get("lib_sources") or {})
-            mapping[guid] = clean
-            cfg["lib_sources"] = mapping
-            self._persist(cfg)
-        return True, "ok"
-
-    def lib_keywords(self, guid: str) -> dict:
-        with _LOCK:
-            raw = (self.get().get("lib_keywords") or {}).get(guid)
-            if not isinstance(raw, dict):
-                return {"include": [], "exclude": []}
-            return {
-                "include": self.normalize_keywords(raw.get("include"))[:self._LIB_KW_MAX],
-                "exclude": self.normalize_keywords(raw.get("exclude"))[:self._LIB_KW_MAX],
-            }
-
-    def set_lib_keywords(self, guid: str, include, exclude) -> tuple[bool, str]:
-        if not isinstance(guid, str) or not guid:
-            return False, "guid 非法"
-        inc = self.normalize_keywords(include)[:self._LIB_KW_MAX]
-        exc = self.normalize_keywords(exclude)[:self._LIB_KW_MAX]
-        with _LOCK:
-            cfg = self.get()
-            mapping = dict(cfg.get("lib_keywords") or {})
-            if not inc and not exc:
-                mapping.pop(guid, None)
-            else:
-                mapping[guid] = {"include": inc, "exclude": exc}
-            cfg["lib_keywords"] = mapping
-            self._persist(cfg)
-        return True, "ok"
 
     def set_loose_filter(self, sid: str, on: bool) -> tuple[bool, str]:
         """放宽正片（标题/备注噪音）过滤；分类层面的红线不受影响。"""

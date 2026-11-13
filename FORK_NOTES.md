@@ -70,6 +70,8 @@ NAS 跑的是复刻版 lib-controls 分支（定制 1+2+3+4+5，2026-11-01 07:29
 
 ## 定制 5：单库控制——启用 / 排序 / 源筛选 / 关键词过滤（2026-11-01 开发，分支 feat/lib-controls，已部署）
 
+> ⚠ **已移除（2026-11-06，用户明确要求以作者/上游为准）**：上游 v0.2.72 已原生提供虚拟库统一管理（`proxy/vlibs.py`：`lib_order` / `lib_hidden` / `lib_placement` / `lib_anchor`，以及 `app.py` 的 `_virtual_lib_list()` / `/v/api/ext/libs`）。复刻定制 5 用不同配置键（`disabled_lib_guids` / `library_order` / `lib_sources` / `lib_keywords`）与不同逻辑，导致管理页勾选后显示仍按复刻旧设置走、与上游原生 UI 冲突。按复刻维护原则（作者已添加的功能，复刻不重复添加，以官方版本为准），定制 5 已于 2026-11-06 从复刻库中删除，改用上游原生实现。删除范围：`config.py` 的 4 个配置键与 11 个相关方法、`app.py` 的 4 个辅助函数＋5 个专属接口（`/lib/enable`、`/lib/move`、`/lib/order-guids`、`/lib/sources`、`/lib/keywords`）＋可见性/排序/源/关键词过滤逻辑、`catalog.py` 的 `filtered_window` 与 `allowed_sources` 透传及 `match_keywords` / `_allowed_key` / `_brief_keywords_hay` 辅助函数、`admin_ui.py` 恢复为上游原生（去掉每卡开关/↑↓/源多选/关键词输入与「⑤ 自定义子库」一节）。定制 2、3、4 全部保留；自定义子库（定制 4）本身仍在，改走上游原生 UI 的主库列表显示。旧 `config.json` 里若残留这 4 个键，现已无人读取，可忽略。以下为历史记录，仅供参考。
+
 - 每张虚拟库卡（热门四库、海量四库、自定义子库）在管理页「虚拟媒体库」上
   直接可调：启用开关、↑/↓ 排序、置顶（保留）、源筛选、关键词过滤。
 - 启用：`disabled_lib_guids`，停用的库在飞牛 App 里整张不出、直接打开也
@@ -131,3 +133,39 @@ NAS 跑的是复刻版 lib-controls 分支（定制 1+2+3+4+5，2026-11-01 07:29
 - 本次合并本地验证通过：py_compile 全过、无重复顶层定义、无路由撞车、
   FastAPI 导入冒烟通过（101 路由）、_virtual_lib_list 实跑正常（动漫
   cat_hidden=True）。推送到 GitHub 与 NAS 部署待后续步骤（见当周同步报告）。
+- ⚠ 补充（2026-11-06 同日，合并后）：用户明确要求以作者为准，定制 5
+  已随后移除、改用上游 v0.2.72 原生虚拟库管理（见上文「定制 5」一节开头的
+  移除说明）。此后复刻保留的定制为 2、3、4（定制 1 已于本次合并时随上游
+  补齐而删除）。
+
+## 每周同步 2026-11-13：合入上游 v0.2.72 → v1.1.0（保留定制 2、3、4）
+
+- 上游 HEAD：380a86e（v1.1.0，2026-11-12）；复刻合入前 HEAD：d0bac97
+  （v0.2.72 + 定制 5 已移除）。上游本周 21 个提交，全是发布/moo.json
+  提交，实际代码变化在 v0.2.73 → v1.0.0 → v1.0.1-beta.1–4 → v1.1.0。
+- 合入的上游改动：全端续播打通（#EXT-X-START 注入、起播定位兜底、历史快照
+  驱动续播）、片头/片尾/中段跳过（skip_marks.py）、管理页按功能域重归纳
+  （admin_ui.py 大改）、无安卓订阅与管理闭环（DRPY/JS 源即时同步、Guard
+  只报告不导入）、订阅管理（subscriptions.py、刷新周期/失败退避）、源批量
+  探活（source_probe.py）、网盘扫码（panqr.py）、二级目录首次加载修复、
+  冷片 genres 修复、去广告中位数防误判、统一版本与升级（只发统一包，
+  lite/full 不再分资产）、播放基线 v0.2.42 秒播保持。
+- 合并：仅 1 处冲突（proxy/catalog.py 的 __init__ 缓存定义：复刻
+  _custom_cache/_filtered_cache 与上游 _standalone_cache），两边都保留，
+  无硬合。其余文件自动合入。admin_ui.py 与上游 v1.1.0 完全一致——复刻在
+  管理页本无定制（定制 5 的管理页部分已于 11-06 随定制 5 删除），无内容丢失。
+- 保留的定制：2（分类隐藏，动漫默认藏）、3（噪音词“短剧”）、4（源健康
+  阶梯停用 DEAD_FAILS=3、15 分钟→24 小时→3 天；自由筛选预设；自定义子库）。
+  定制 1、5 已删（上游已原生提供）。拒绝上游的改动：无（本周上游未再动
+  源健康阈值；v1.1.0 的源探活与阶梯停用不冲突）。
+- 本次合并本地验证：py_compile 全过；无重复顶层定义；FastAPI 导入冒烟通过
+  （108 路由；source_priority({'id':'ffzy'})=45；_pan_match 夸克返回 dict、
+  CMS 直链返回 None；hidden 默认 ['anime']；junk 含“短剧”；DEAD_FAILS=3；
+  _virtual_lib_list 实跑 9 库，动漫 cat_hidden=True）；admin_ui 内嵌 JS
+  node --check 通过；上游测试套件 261 通过 / 57 失败，与纯上游 v1.1.0
+  的失败集完全一致（合并未引入新失败；失败为上游自身环境相关）。
+- 未合入（推不上去，非放弃）：二进制文件——wheelhouse 新增 2 个 .whl
+  （离线依赖）、proxy/assets/wechat-qr.jpg（新增）、alipay.jpg、
+  placeholder.ts（上周已列）；.github/workflows（token 缺 workflow 权限）。
+  不影响 NAS 插件运行。
+- NAS 更新见当周同步报告（hidden_files/weekly-sync-2026-11-13.md）。
